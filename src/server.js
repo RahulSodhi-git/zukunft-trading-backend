@@ -41,7 +41,7 @@ app.use(cors({
 
 app.use("/worker", express.json({ limit: "2mb" }));
 app.use(express.json({ limit: "64kb" }));
-app.use(rateLimit({ windowMs: 60_000, limit: 40 }));
+app.use(rateLimit({ windowMs: 60_000, limit: Number(process.env.HTTP_RATE_LIMIT || 40) }));
 
 function asyncRoute(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);

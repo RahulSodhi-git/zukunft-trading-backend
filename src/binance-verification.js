@@ -11,9 +11,13 @@ export async function verifyViaWorker(query, apiKey, apiSecret, options = {}) {
   // process memory. This migration must not be used to evade a provider ban.
   const retryAt = Math.max(options.demo ? 0 : 1791665443441, Number(saved.rows[0]?.details?.retryAt || 0));
   if ((options.now || Date.now)() < retryAt) return { status:'failed', message:`Binance cooldown. Retry after ${new Date(retryAt).toISOString()}. No verification request was sent; your existing keys are unchanged.` };
+  if(options.demo){
+    const ready=await query("select service from worker_capabilities where service='verifier' and protocol>=2 and heartbeat_at>now()-interval '90 seconds'");
+    if(!ready.rows.length)return {status:'failed',message:'Demo/Testnet connection service is awaiting its server update. Your keys were not saved or sent to live Binance.'};
+  }
   const id = crypto.randomUUID();
   const ciphertext = encryptForWorker({ apiKey, apiSecret, environment:options.demo ? 'demo' : 'live' });
-  await query('insert into binance_verification_jobs (id,ciphertext,user_id) values ($1,$2,$3)', [id,ciphertext,options.userId || null]);
+  await query('insert into binance_verification_jobs (id,ciphertext,user_id,environment) values ($1,$2,$3,$4)', [id,ciphertext,options.userId || null,options.demo?'demo':'live']);
   try {
     for (let index=0; index<attempts; index++) {
       await wait(1000);

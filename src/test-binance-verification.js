@@ -10,6 +10,7 @@ process.env.WORKER_TOKEN = 'test-worker-token';
 let job, cooldown=0, deletes=0;
 const now=Math.max(Date.now(),1791665443442);
 async function query(sql, values) {
+  if(sql.includes('worker_capabilities'))return {rows:[]};
   if (sql.includes('system_migrations')) return {rows:[{details:{retryAt:cooldown}}]};
   if (sql.startsWith('insert into binance_verification_jobs')) { job={id:values[0],ciphertext:values[1],status:'pending'}; return {rows:[],rowCount:1}; }
   if (sql.startsWith('select result')) return {rows:job ? [{result:job.result}] : []};

@@ -17,6 +17,7 @@ process.env.JWT_SECRET=crypto.randomBytes(32).toString('hex');
 process.env.WORKER_TOKEN='test-only-worker-token';
 process.env.EMAIL_DELIVERY_MODE='console';
 process.env.ACCOUNT_EMAIL_DELAY_MS='1';
+process.env.HTTP_RATE_LIMIT='500';
 delete process.env.SMS_WEBHOOK_URL;
 const keys=crypto.generateKeyPairSync('rsa',{modulusLength:3072});
 process.env.WORKER_PUBLIC_KEY_B64=Buffer.from(keys.publicKey.export({type:'spki',format:'pem'})).toString('base64');
@@ -37,11 +38,17 @@ try {
   await ensureRuntimeSchema();
   server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
   const base=`http://127.0.0.1:${server.address().port}`;
-  const request=async(path,body,token,worker=false)=>{
-    const response=await originalFetch(base+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',...(token?{Authorization:`Bearer ${token}`}:{ }),...(worker?{'X-Worker-Token':process.env.WORKER_TOKEN}:{})},body:body?JSON.stringify(body):undefined});
+  const request=async(path,body,token,worker=false,legacy=false)=>{
+    const response=await originalFetch(base+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',...(token?{Authorization:`Bearer ${token}`}:{ }),...(worker?{'X-Worker-Token':process.env.WORKER_TOKEN,...(!legacy?{'X-Worker-Protocol':'2'}:{})}:{})},body:body?JSON.stringify(body):undefined});
     return {status:response.status,body:await response.json()};
   };
   const password='DemoPassword123';
+  const probe=crypto.randomUUID();
+  await pool.query("insert into binance_verification_jobs(id,ciphertext,environment) values ($1,'test-probe','demo')",[probe]);
+  assert.equal((await request('/worker/verification',null,null,true,true)).body.job,null,'Legacy verifier cannot receive Demo keys');
+  assert.equal((await request('/worker/verification',null,null,true)).body.job.id,probe);
+  await pool.query('delete from binance_verification_jobs where id=$1',[probe]);
+  await request('/worker/verification',null,null,true);
   const users=[];
   for(const type of ['starter_demo','pro_live']){
     const signup=await request('/auth/signup',{accountType:type,firstName:'Integration',lastName:'Test',country:'Germany',email:'integration@example.test',password,...(type==='pro_live'?{dob:'2000-01-01',phoneCode:'+49',phone:'1700000009'}:{dob:null,phoneCode:null,phone:null})});
@@ -76,6 +83,8 @@ try {
     assert.equal((await request('/onboarding/coinalyze',{coinalyzeApiKey:'coinalyze-test-key-1234567'},token)).status,200);
     const work=await request('/worker/accounts?workerId=integration-worker',null,null,true);
     assert.ok(work.body.accounts.some(row=>row.user_id===me.body.user.id),'Bot auto-provisioned BEFORE capital setup');
+    const legacy=await request('/worker/accounts?workerId=integration-worker',null,null,true,true);
+    assert.ok(legacy.body.accounts.every(row=>row.account_type==='pro_live'),'Legacy workers never receive Demo accounts');
     assert.equal((await request('/worker/accounts?workerId=other-worker',null,null,true)).body.accounts.length,0,'Other worker cannot claim same users');
     users.push({id:me.body.user.id,token,type});
   }

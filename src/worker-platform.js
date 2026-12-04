@@ -41,12 +41,16 @@ function safeEqual(value, expected) {
 }
 
 export async function ensureWorkerSchema(query) {
+  await query(`create table if not exists worker_capabilities (
+    service text primary key,protocol integer not null,heartbeat_at timestamptz not null default now()
+  )`);
   await query(`create table if not exists binance_verification_jobs (
     id uuid primary key, ciphertext text, status text not null default 'pending',
     result jsonb, created_at timestamptz not null default now(),
     expires_at timestamptz not null default now() + interval '45 seconds'
   )`);
   await query(`alter table binance_verification_jobs add column if not exists user_id uuid references users(id) on delete cascade`);
+  await query("alter table binance_verification_jobs add column if not exists environment text not null default 'live'");
   await query(`
     create table if not exists client_bot_credentials (
       user_id uuid primary key references users(id) on delete cascade,
@@ -127,11 +131,14 @@ export function registerWorkerPlatform({ app, query, auth, requireActivePayment,
   }
 
   app.get('/worker/verification', workerAuth, asyncRoute(async (req, res) => {
+    const protocol2=req.headers['x-worker-protocol']==='2';
+    if(protocol2) await query("insert into worker_capabilities(service,protocol,heartbeat_at) values ('verifier',2,now()) on conflict (service) do update set protocol=2,heartbeat_at=now()");
     await query("delete from binance_verification_jobs where expires_at < now()");
     const result = await query(`update binance_verification_jobs set status='processing'
       where id=(select id from binance_verification_jobs where status='pending'
-        and expires_at>now() order by created_at for update skip locked limit 1)
-      returning id,ciphertext`);
+        and expires_at>now() and (environment='live' or $1::boolean)
+        order by created_at for update skip locked limit 1)
+      returning id,ciphertext`,[protocol2]);
     res.json({ job: result.rows[0] || null });
   }));
   app.post('/worker/verification/:id', workerAuth, asyncRoute(async (req, res) => {
@@ -147,21 +154,29 @@ export function registerWorkerPlatform({ app, query, auth, requireActivePayment,
   }));
 
   app.get("/worker/accounts", workerAuth, asyncRoute(async (req, res) => {
+    const protocol2=req.headers['x-worker-protocol']==='2';
+    if(protocol2) await query("insert into worker_capabilities(service,protocol,heartbeat_at) values ('worker',2,now()) on conflict (service) do update set protocol=2,heartbeat_at=now()");
     const workerId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).parse(req.query.workerId || 'zukunft-customers-01');
     const result = await query(
       `update client_bot_setups s set assigned_worker_id=$1,worker_heartbeat_at=now()
        from users u,client_bot_credentials c,user_plans p
        where s.user_id=u.id and c.user_id=u.id and p.user_id=u.id
          and u.account_status='active' and p.status='active'
-         and (u.account_type='pro_live' or (u.account_type='starter_demo' and p.demo_expires_at>now()))
+         and (u.account_type='pro_live' or ($2::boolean and u.account_type='starter_demo' and p.demo_expires_at>now()))
          and (s.assigned_worker_id is null or s.assigned_worker_id=$1)
          and s.binance_status='verified' and s.coinalyze_status='verified'
          and c.binance_ciphertext is not null and c.coinalyze_ciphertext is not null
        returning s.user_id,u.customer_number,u.account_type,p.demo_expires_at,
          s.capital_amount,s.capital_currency,s.desired_state,s.provisioning_status,
-         c.binance_ciphertext,c.coinalyze_ciphertext,c.credential_version`, [workerId]
+         c.binance_ciphertext,c.coinalyze_ciphertext,c.credential_version`, [workerId,protocol2]
     );
     res.json({ accounts: result.rows });
+  }));
+
+  app.get('/connection-service/status', asyncRoute(async (req,res) => {
+    const result=await query("select service from worker_capabilities where protocol>=2 and heartbeat_at>now()-interval '90 seconds'");
+    const services=new Set(result.rows.map(row=>row.service));
+    res.json({demoReady:services.has('verifier'),workerReady:services.has('worker')});
   }));
 
   app.get('/worker/cleanup', workerAuth, asyncRoute(async (req,res) => {
