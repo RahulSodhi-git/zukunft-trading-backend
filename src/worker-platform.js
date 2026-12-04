@@ -8,8 +8,8 @@ const heartbeatSchema = z.object({
     credentialVersion: z.number().int().nonnegative(),
     actualState: z.enum(["provisioning", "paused", "running", "stopped", "error"]),
     error: z.string().max(500).nullable().optional(),
-    openPositions: z.array(z.record(z.unknown())).max(100).default([]),
-    recentClosedTrades: z.array(z.record(z.unknown())).max(200).default([])
+    openPositions: z.array(z.record(z.string(),z.unknown())).max(100).default([]),
+    recentClosedTrades: z.array(z.record(z.string(),z.unknown())).max(200).default([])
   })).max(500).default([])
 });
 
@@ -46,6 +46,7 @@ export async function ensureWorkerSchema(query) {
     result jsonb, created_at timestamptz not null default now(),
     expires_at timestamptz not null default now() + interval '45 seconds'
   )`);
+  await query(`alter table binance_verification_jobs add column if not exists user_id uuid references users(id) on delete cascade`);
   await query(`
     create table if not exists client_bot_credentials (
       user_id uuid primary key references users(id) on delete cascade,
@@ -104,7 +105,6 @@ export async function reconcileProvisioning(query, userId) {
   const row = result.rows[0];
   const ready = row?.binance_status === "verified"
     && row?.coinalyze_status === "verified"
-    && Number(row?.capital_amount || 0) >= 100
     && row?.has_binance
     && row?.has_coinalyze;
   await query(
@@ -147,22 +147,32 @@ export function registerWorkerPlatform({ app, query, auth, requireActivePayment,
   }));
 
   app.get("/worker/accounts", workerAuth, asyncRoute(async (req, res) => {
+    const workerId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).parse(req.query.workerId || 'zukunft-customers-01');
     const result = await query(
-      `select s.user_id,u.customer_number,s.capital_amount,s.capital_currency,s.desired_state,
-              s.provisioning_status,c.binance_ciphertext,c.coinalyze_ciphertext,c.credential_version
-       from client_bot_setups s
-       join users u on u.id=s.user_id
-       join client_bot_credentials c on c.user_id=s.user_id
-       join client_profiles p on p.user_id=s.user_id
-       where p.payment_status='active'
-         and s.binance_status='verified'
-         and s.coinalyze_status='verified'
-         and s.capital_amount>= 100
-         and c.binance_ciphertext is not null
-         and c.coinalyze_ciphertext is not null
-       order by s.updated_at asc`
+      `update client_bot_setups s set assigned_worker_id=$1,worker_heartbeat_at=now()
+       from users u,client_bot_credentials c,user_plans p
+       where s.user_id=u.id and c.user_id=u.id and p.user_id=u.id
+         and u.account_status='active' and p.status='active'
+         and (u.account_type='pro_live' or (u.account_type='starter_demo' and p.demo_expires_at>now()))
+         and (s.assigned_worker_id is null or s.assigned_worker_id=$1)
+         and s.binance_status='verified' and s.coinalyze_status='verified'
+         and c.binance_ciphertext is not null and c.coinalyze_ciphertext is not null
+       returning s.user_id,u.customer_number,u.account_type,p.demo_expires_at,
+         s.capital_amount,s.capital_currency,s.desired_state,s.provisioning_status,
+         c.binance_ciphertext,c.coinalyze_ciphertext,c.credential_version`, [workerId]
     );
     res.json({ accounts: result.rows });
+  }));
+
+  app.get('/worker/cleanup', workerAuth, asyncRoute(async (req,res) => {
+    const workerId=z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).parse(req.query.workerId || 'zukunft-customers-01');
+    const result = await query('select user_id from demo_cleanup_jobs where worker_id=$1 or worker_id is null order by created_at limit 500',[workerId]);
+    res.json({users:result.rows.map(row=>row.user_id)});
+  }));
+  app.post('/worker/cleanup', workerAuth, asyncRoute(async (req,res) => {
+    const data=z.object({users:z.array(z.string().uuid()).max(500),workerId:z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).default('zukunft-customers-01')}).strict().parse(req.body);
+    await query('delete from demo_cleanup_jobs where user_id=any($1::uuid[]) and (worker_id=$2 or worker_id is null)',[data.users,data.workerId]);
+    res.json({ok:true});
   }));
 
   app.post("/worker/heartbeat", workerAuth, asyncRoute(async (req, res) => {
@@ -175,7 +185,10 @@ export function registerWorkerPlatform({ app, query, auth, requireActivePayment,
         `insert into client_bot_snapshots
           (user_id,worker_id,actual_state,open_positions,recent_closed_trades,last_error,credential_version,heartbeat_at,updated_at)
          select $1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,now(),now()
-         where exists (select 1 from client_bot_credentials where user_id=$1 and credential_version=$7)
+         where exists (select 1 from client_bot_credentials c join client_bot_setups s on s.user_id=c.user_id
+           join users u on u.id=c.user_id join user_plans p on p.user_id=u.id
+           where c.user_id=$1 and c.credential_version=$7 and s.assigned_worker_id=$2
+           and u.account_status='active' and (u.account_type='pro_live' or p.demo_expires_at>now()))
          on conflict (user_id) do update set
            worker_id=excluded.worker_id,actual_state=excluded.actual_state,
            open_positions=excluded.open_positions,recent_closed_trades=excluded.recent_closed_trades,

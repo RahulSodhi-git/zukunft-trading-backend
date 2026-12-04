@@ -42,7 +42,7 @@ async function connectionRow(query, userId, lock = false) {
 }
 
 export function registerCredentialSettings({ app, query, transaction, auth, requireActivePayment,
-  asyncRoute, verifyBinanceFutures, verifyCoinalyze }) {
+  asyncRoute, verifyBinanceFutures, verifyCoinalyze, assertAccess = async () => {} }) {
   app.get("/settings/connections", auth, requireActivePayment, asyncRoute(async (req, res) => {
     const row = await connectionRow(query, req.userId);
     let canReplace = true;
@@ -66,7 +66,7 @@ export function registerCredentialSettings({ app, query, transaction, auth, requ
         let verified;
         try {
           verified = provider === "binance"
-            ? await verifyBinanceFutures(input.binanceApiKey, input.binanceApiSecret)
+            ? await verifyBinanceFutures(input.binanceApiKey, input.binanceApiSecret, req.account)
             : await verifyCoinalyze(input.coinalyzeApiKey);
         } catch {
           return res.status(502).json({ error: "Could not load account information. Existing credentials are unchanged." });
@@ -76,6 +76,7 @@ export function registerCredentialSettings({ app, query, transaction, auth, requ
         }
         const setup = await transaction(async client => {
           const tx = (sql, values) => client.query(sql, values);
+          await assertAccess(tx, req.userId, true);
           await tx("insert into client_bot_setups (user_id) values ($1) on conflict (user_id) do nothing", [req.userId]);
           checkReplacement(await connectionRow(tx, req.userId, true), provider, settingsOnly);
           await storeWorkerCredential(tx, req.userId, provider, provider === "binance"

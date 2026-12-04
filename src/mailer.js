@@ -13,6 +13,7 @@ export function hasEmailConfig() {
 }
 
 function labelForPurpose(purpose) {
+  if (purpose === 'demo_signup') return '7-day Demo account verification';
   if (purpose === "pro_live_signup") return "Pro Live account verification";
   if (purpose === "login") return "login verification";
   return "account verification";
@@ -95,7 +96,7 @@ export async function sendOtpEmail({ to, code, firstName, purpose = "account" })
 }
 
 export async function sendAccountCreatedEmail({ to, firstName, customerNumber, accountType }) {
-  const planName = "Pro Live";
+  const planName = accountType === 'starter_demo' ? '7-day Demo' : 'Live';
   if (process.env.EMAIL_DELIVERY_MODE === "console") {
     console.log(`[Zukunft Account] ${planName} email=${to} customer=${customerNumber}`);
     return;

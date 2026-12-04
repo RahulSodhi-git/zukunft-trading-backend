@@ -1,13 +1,25 @@
 name: Customer platform safety tests
 on:
   push:
-    branches: [main, customer-worker-integration]
+    branches: [main, customer-worker-integration, demo-live-automation]
   pull_request:
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: local_ci_only
+          POSTGRES_DB: zukunft_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:local_ci_only@localhost:5432/zukunft_test
     strategy:
       matrix:
         node: [22, 24]
@@ -20,6 +32,8 @@ jobs:
       - run: npm ci
       - run: node --check src/server.js
       - run: node src/test-binance-cooldown.js
+      - run: node src/test-account-lifecycle.js
       - run: node src/test-binance-verification.js
       - run: node src/test-credential-settings.js
       - run: node src/test-worker-platform.js
+      - run: node src/test-demo-integration.js

@@ -8,6 +8,7 @@ import jwt from "jsonwebtoken";
 import { z } from "zod";
 import { query, transaction } from "./db.js";
 import { registerCredentialSettings } from "./credential-settings.js";
+import { accountAccess, ensureLifecycleSchema, startDemoMaintenance } from "./account-lifecycle.js";
 import { verifyViaWorker } from "./binance-verification.js";
 import { hasSmsConfig, sendAccountCreatedEmail, sendOtpEmail, sendPhoneOtp } from "./mailer.js";
 import {
@@ -46,56 +47,8 @@ function asyncRoute(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 }
 
-function hasPayPalConfig() {
-  return Boolean(process.env.PAYPAL_CLIENT_ID && process.env.PAYPAL_CLIENT_SECRET);
-}
-
-function paypalBaseUrl() {
-  return String(process.env.PAYPAL_MODE || "sandbox").toLowerCase() === "live"
-    ? "https://api-m.paypal.com"
-    : "https://api-m.sandbox.paypal.com";
-}
-
-async function paypalAccessToken() {
-  if (!hasPayPalConfig()) throw new Error("PayPal is not configured.");
-  const credentials = Buffer.from(`${process.env.PAYPAL_CLIENT_ID}:${process.env.PAYPAL_CLIENT_SECRET}`).toString("base64");
-  const response = await fetch(`${paypalBaseUrl()}/v1/oauth2/token`, {
-    method: "POST",
-    headers: {
-      Authorization: `Basic ${credentials}`,
-      "Content-Type": "application/x-www-form-urlencoded"
-    },
-    body: "grant_type=client_credentials"
-  });
-  const data = await response.json();
-  if (!response.ok || !data.access_token) throw new Error(data.error_description || "PayPal authentication failed.");
-  return data.access_token;
-}
-
-async function paypalRequest(path, { method = "GET", body, requestId } = {}) {
-  const accessToken = await paypalAccessToken();
-  const response = await fetch(`${paypalBaseUrl()}${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-      Prefer: "return=representation",
-      ...(requestId ? { "PayPal-Request-Id": requestId } : {})
-    },
-    body: body ? JSON.stringify(body) : undefined
-  });
-  const data = await response.json();
-  if (!response.ok) {
-    const detail = data.details?.[0]?.description || data.message || "PayPal request failed.";
-    const error = new Error(detail);
-    error.status = response.status;
-    throw error;
-  }
-  return data;
-}
-
 const signupSchema = z.object({
-  accountType: z.literal("pro_live").default("pro_live"),
+  accountType: z.enum(["starter_demo", "pro_live"]).default("pro_live"),
   firstName: z.string().trim().min(1),
   lastName: z.string().trim().min(1),
   dob: z.string().min(8).nullable().optional(),
@@ -108,6 +61,7 @@ const signupSchema = z.object({
 
 const loginSchema = z.object({
   identifier: z.string().trim().min(3),
+  accountType: z.enum(['starter_demo','pro_live']).default('pro_live'),
   password: z.string().optional()
 });
 
@@ -203,7 +157,9 @@ async function makeCustomerNumber(client) {
 
 async function verifyOtp(userId, target, code) {
   const result = await query(
-    "select id, code_hash, expires_at from otp_codes where user_id=$1 and target=$2 and used_at is null order by created_at desc limit 1",
+    `update otp_codes set attempts=attempts+1 where id=(select id from otp_codes
+     where user_id=$1 and target=$2 and used_at is null order by created_at desc limit 1)
+     and attempts<5 and used_at is null returning id,code_hash,expires_at`,
     [userId, target]
   );
   const otp = result.rows[0];
@@ -284,69 +240,7 @@ async function ensureRuntimeSchema() {
       details jsonb not null default '{}'::jsonb
     )
   `);
-  await transaction(async client => {
-    const migrationKey = "provision_setup_owner_20261009";
-    await client.query("select pg_advisory_xact_lock(hashtext($1))", [migrationKey]);
-    const applied = await client.query("select 1 from system_migrations where key=$1", [migrationKey]);
-    if (applied.rows.length) return;
-
-    const setupEmail = String(process.env.SETUP_ACCOUNT_EMAIL || "rstrading.zukunft@gmail.com").trim().toLowerCase();
-    const setupPasswordHash = String(
-      process.env.SETUP_ACCOUNT_PASSWORD_HASH
-      || "$2a$12$WGaLJwZ2MVwEhfKhuiOQ.eN1TJrxLOmquU.N5Pm0jTVi2PIyWDRg."
-    );
-    const existing = await client.query(
-      "select id from users where lower(email)=lower($1) and account_type='pro_live' limit 1",
-      [setupEmail]
-    );
-    let userId;
-    if (existing.rows.length) {
-      userId = existing.rows[0].id;
-      await client.query(
-        `update users set customer_number='ZT-SETUP-001', password_hash=$2, email_verified=true,
-           phone_verified=true, account_status='active', updated_at=now() where id=$1`,
-        [userId, setupPasswordHash]
-      );
-    } else {
-      const created = await client.query(
-        `insert into users
-          (customer_number,account_type,first_name,last_name,country,email,password_hash,email_verified,phone_verified,account_status)
-         values ('ZT-SETUP-001','pro_live','Setup','Owner','Germany',$1,$2,true,true,'active')
-         returning id`,
-        [setupEmail, setupPasswordHash]
-      );
-      userId = created.rows[0].id;
-    }
-
-    await client.query(
-      `insert into user_plans (user_id,plan_code,status,pro_started_at)
-       values ($1,'pro_live','active',now())
-       on conflict (user_id) do update set plan_code='pro_live',status='active',
-         pro_started_at=coalesce(user_plans.pro_started_at,now()),updated_at=now()`,
-      [userId]
-    );
-    await client.query(
-      `insert into pro_profiles (user_id,date_of_birth,phone_code,phone_number,phone_verified)
-       values ($1,'1990-01-01','+49','0000000001',true)
-       on conflict (user_id) do update set phone_verified=true,updated_at=now()`,
-      [userId]
-    );
-    await client.query(
-      `insert into client_profiles (user_id,payment_status,onboarding_step,paid_at)
-       values ($1,'active','api_setup',now())
-       on conflict (user_id) do update set payment_status='active',onboarding_step='api_setup',
-         paid_at=coalesce(client_profiles.paid_at,now()),updated_at=now()`,
-      [userId]
-    );
-    await client.query(
-      "insert into client_bot_setups (user_id) values ($1) on conflict (user_id) do nothing",
-      [userId]
-    );
-    await client.query(
-      "insert into system_migrations (key,details) values ($1,$2::jsonb)",
-      [migrationKey, JSON.stringify({ customerNumber: "ZT-SETUP-001", email: setupEmail })]
-    );
-  });
+  await ensureLifecycleSchema(query);
   const cleanup = await query(
     "select details from system_migrations where key=$1",
     ["purge_legacy_accounts_20261001"]
@@ -354,34 +248,6 @@ async function ensureRuntimeSchema() {
   legacyAccountCleanup = cleanup.rows.length
     ? { applied: true, skipped: false, ...cleanup.rows[0].details }
     : { applied: false, skipped: true, deletedUsers: 0, remainingUsers: null };
-}
-
-async function activatePayPalOrder(order, userId) {
-  const purchase = order.purchase_units?.[0];
-  const capture = purchase?.payments?.captures?.find(item => item.status === "COMPLETED");
-  if (
-    order.status !== "COMPLETED" ||
-    purchase?.custom_id !== userId ||
-    purchase?.amount?.currency_code !== "USD" ||
-    purchase?.amount?.value !== "100.00" ||
-    capture?.amount?.currency_code !== "USD" ||
-    capture?.amount?.value !== "100.00"
-  ) return false;
-  await query(
-    `update client_profiles
-     set payment_status='active', onboarding_step='api_setup', paypal_order_id=$2,
-         paypal_capture_id=$3,
-         paid_at=coalesce(paid_at,now()), updated_at=now()
-     where user_id=$1`,
-    [userId, order.id, capture.id]
-  );
-  await query("update users set account_status='active', updated_at=now() where id=$1", [userId]);
-  await query(
-    `update user_plans set status='active', pro_started_at=coalesce(pro_started_at,now()), updated_at=now()
-     where user_id=$1 and plan_code='pro_live'`,
-    [userId]
-  );
-  return true;
 }
 
 function sendAccountCreatedLater({ email, firstName, customerNumber, accountType }) {
@@ -394,27 +260,17 @@ function sendAccountCreatedLater({ email, firstName, customerNumber, accountType
 }
 
 async function auth(req, res, next) {
-  const header = req.headers.authorization || "";
-  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
-  try {
-    const payload = jwt.verify(token, jwtSecret);
-    req.userId = payload.sub;
-    next();
-  } catch {
-    res.status(401).json({ error: "Unauthorized" });
-  }
+  const token = (req.headers.authorization || "").replace(/^Bearer /, "");
+  try { req.userId = jwt.verify(token, jwtSecret).sub; }
+  catch { return res.status(401).json({error:"Unauthorized"}); }
+  try { req.account = await accountAccess(query, req.userId); next(); }
+  catch (err) { next(err); }
 }
 
+// Historical function name retained for route compatibility; no payment is required.
 async function requireActivePayment(req, res, next) {
-  try {
-    const result = await query("select payment_status from client_profiles where user_id=$1", [req.userId]);
-    if (result.rows[0]?.payment_status !== "active") {
-      return res.status(402).json({ error: "Complete the one-time $100 Pro activation payment before continuing." });
-    }
-    next();
-  } catch (err) {
-    next(err);
-  }
+  try { req.account = await accountAccess(query, req.userId); next(); }
+  catch (err) { next(err); }
 }
 
 function cleanProviderMessage(value, fallback) {
@@ -432,8 +288,8 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
   }
 }
 
-async function verifyBinanceFutures(apiKey, apiSecret) {
-  return verifyViaWorker(query, apiKey, apiSecret);
+async function verifyBinanceFutures(apiKey, apiSecret, account = {}) {
+  return verifyViaWorker(query, apiKey, apiSecret, { userId:account.id, demo:account.account_type === "starter_demo" });
 }
 
 async function verifyCoinalyze(apiKey) {
@@ -456,7 +312,7 @@ function setupComplete(row) {
   return row?.binance_status === "verified" && row?.coinalyze_status === "verified" && Number(row?.capital_amount || 0) >= 100;
 }
 
-async function findUser(identifier) {
+async function findUser(identifier, accountType = 'pro_live') {
   const value = String(identifier).trim().toLowerCase();
   const result = await query(
     `select u.*
@@ -467,10 +323,10 @@ async function findUser(identifier) {
        or lower(u.customer_number)=$1
        or lower(concat_ws(' ', pp.phone_code, pp.phone_number))=$1
        or lower(pp.phone_number)=$1
-     ) and u.account_type='pro_live'
+     ) and u.account_status='active' and u.account_type=$2
      order by u.created_at desc
      limit 1`,
-    [value]
+    [value,accountType]
   );
   return result.rows[0];
 }
@@ -480,8 +336,10 @@ app.get("/health", (req, res) => res.json({
   binanceVerification: "oracle-encrypted-queue-v1",
   release: process.env.RENDER_GIT_COMMIT || null,
   phoneOtpConfigured: hasSmsConfig(),
-  paymentProvider: "paypal",
-  paypalConfigured: hasPayPalConfig()
+  paymentProvider: null,
+  paymentRequired: false,
+  paypalConfigured: false,
+  accountOptions: ["starter_demo","pro_live"]
 }));
 
 app.get("/health/db", async (req, res) => {
@@ -542,10 +400,10 @@ app.get("/public/performance", asyncRoute(async (req, res) => {
 app.post("/auth/signup", asyncRoute(async (req, res) => {
   const data = signupSchema.parse(req.body);
   const phoneCode = normalizePhoneCode(data.phoneCode);
-  if (!data.dob || !data.phoneCode || !data.phone) {
+  if (data.accountType === "pro_live" && (!data.dob || !data.phoneCode || !data.phone)) {
     return res.status(400).json({ error: "Pro account requires date of birth, phone extension and mobile number." });
   }
-  const phoneOtpEnabled = hasSmsConfig();
+  const phoneOtpEnabled = data.accountType === "pro_live" && hasSmsConfig();
 
   const existingEmail = await query("select id from users where lower(email)=$1 and account_type=$2 limit 1", [data.email, data.accountType]);
   if (existingEmail.rows.length) return res.status(409).json({ error: "Pro account already exists for this email." });
@@ -564,7 +422,7 @@ app.post("/auth/signup", asyncRoute(async (req, res) => {
     "select user_id from pro_profiles where lower(phone_code)=lower($1) and lower(phone_number)=lower($2) limit 1",
     [phoneCode, data.phone]
   );
-  if (existingPhone.rows.length) return res.status(409).json({ error: "Pro account already exists for this phone number." });
+  if (data.accountType === "pro_live" && existingPhone.rows.length) return res.status(409).json({ error: "Pro account already exists for this phone number." });
 
   const passwordHash = await hash(data.password);
   const emailOtp = makeOtp();
@@ -582,9 +440,9 @@ app.post("/auth/signup", asyncRoute(async (req, res) => {
       data.country,
       data.email,
       passwordHash,
-      data.dob,
-      phoneCode,
-      data.phone,
+      data.accountType === "pro_live" ? data.dob : null,
+      data.accountType === "pro_live" ? phoneCode : null,
+      data.accountType === "pro_live" ? data.phone : null,
       await hashOtp(emailOtp),
       phoneOtp ? await hashOtp(phoneOtp) : null,
       otpTtlMinutes
@@ -597,7 +455,7 @@ app.post("/auth/signup", asyncRoute(async (req, res) => {
       to: pending.email,
       code: emailOtp,
       firstName: data.firstName,
-      purpose: "pro_live_signup"
+      purpose: data.accountType === 'starter_demo' ? 'demo_signup' : 'pro_live_signup'
     });
     if (phoneOtpEnabled) await sendPhoneOtp({ to: `${phoneCode}${data.phone}`, code: phoneOtp });
   } catch (err) {
@@ -607,7 +465,7 @@ app.post("/auth/signup", asyncRoute(async (req, res) => {
   res.status(201).json({
     signupRequestId: pending.id,
     email: pending.email,
-    accountType: "pro_live",
+    accountType: data.accountType,
     emailOtpSent: true,
     phoneOtpSent: phoneOtpEnabled
   });
@@ -616,7 +474,7 @@ app.post("/auth/signup", asyncRoute(async (req, res) => {
 app.post("/auth/verify-signup", asyncRoute(async (req, res) => {
   const schema = z.object({ signupRequestId: z.string().uuid(), emailOtp: z.string().length(6), phoneOtp: z.string().length(6).optional().or(z.literal("")) });
   const data = schema.parse(req.body);
-  const pendingResult = await query("select * from pending_signups where id=$1 limit 1", [data.signupRequestId]);
+  const pendingResult = await query("update pending_signups set verify_attempts=verify_attempts+1 where id=$1 and verify_attempts<5 returning *", [data.signupRequestId]);
   const pending = pendingResult.rows[0];
   if (!pending) return res.status(404).json({ error: "Signup request not found. Please request a new OTP." });
   if (new Date(pending.expires_at).getTime() <= Date.now()) {
@@ -625,23 +483,24 @@ app.post("/auth/verify-signup", asyncRoute(async (req, res) => {
   }
 
   const emailOk = await verifyHash(data.emailOtp, pending.email_otp_hash);
-  if (pending.account_type !== "pro_live") return res.status(410).json({ error: "Demo signup is no longer available. Create a Pro account." });
   const phoneOk = pending.phone_otp_hash ? await verifyHash(data.phoneOtp || "", pending.phone_otp_hash) : true;
   if (!emailOk || !phoneOk) return res.status(400).json({ error: "Incorrect OTP. Please enter the latest OTP sent to you." });
 
   const created = await transaction(async client => {
+    const locked = await client.query("select id from pending_signups where id=$1 and expires_at>now() for update", [pending.id]);
+    if (!locked.rows.length) throw Object.assign(new Error("Signup code already used or expired."), {status:410});
     const existingEmail = await client.query("select id from users where lower(email)=lower($1) and account_type=$2 limit 1", [pending.email, pending.account_type]);
     if (existingEmail.rows.length) throw new Error("Pro account already exists for this email.");
     const existingPhone = await client.query(
       "select user_id from pro_profiles where lower(phone_code)=lower($1) and lower(phone_number)=lower($2) limit 1",
       [pending.phone_code, pending.phone_number]
     );
-    if (existingPhone.rows.length) throw new Error("Pro account already exists for this phone number.");
+    if (pending.account_type === "pro_live" && existingPhone.rows.length) throw new Error("Pro account already exists for this phone number.");
 
     const customerNumber = await makeCustomerNumber(client);
     const userResult = await client.query(
       `insert into users (customer_number, account_type, first_name, last_name, country, email, password_hash, email_verified, phone_verified, account_status)
-       values ($1,$2,$3,$4,$5,$6,$7,true,$8,'pending_payment')
+       values ($1,$2,$3,$4,$5,$6,$7,true,$8,'active')
        returning id, customer_number`,
       [customerNumber, pending.account_type, pending.first_name, pending.last_name, pending.country, pending.email, pending.password_hash, Boolean(pending.phone_otp_hash)]
     );
@@ -649,19 +508,24 @@ app.post("/auth/verify-signup", asyncRoute(async (req, res) => {
 
     await client.query(
       `insert into user_plans (user_id, plan_code, status, demo_started_at, demo_expires_at, pro_started_at)
-       values ($1,'pro_live','pending_payment',null,null,null)`,
-      [user.id]
+       values ($1,$2,'active',case when $2='starter_demo' then now() else null end,
+        case when $2='starter_demo' then now()+interval '7 days' else null end,
+        case when $2='pro_live' then now() else null end)`,
+      [user.id, pending.account_type]
     );
 
+    if (pending.account_type === "pro_live") {
     await client.query(
       `insert into pro_profiles (user_id, date_of_birth, phone_code, phone_number, phone_verified)
        values ($1,$2,$3,$4,$5)`,
       [user.id, pending.date_of_birth, pending.phone_code, pending.phone_number, Boolean(pending.phone_otp_hash)]
     );
 
-    await client.query("insert into client_profiles (user_id) values ($1)", [user.id]);
+    }
+
+    await client.query("insert into client_profiles (user_id,payment_status,onboarding_step) values ($1,'active','api_setup')", [user.id]);
     await client.query("insert into client_bot_setups (user_id) values ($1)", [user.id]);
-    await client.query("insert into country_options (name) values ($1) on conflict (name) do nothing", [pending.country]);
+    if (pending.account_type === 'pro_live') await client.query("insert into country_options (name) values ($1) on conflict (name) do nothing", [pending.country]);
     await client.query("delete from pending_signups where id=$1", [pending.id]);
     return {
       ...user,
@@ -686,11 +550,12 @@ app.post("/auth/verify-signup", asyncRoute(async (req, res) => {
 
 app.post("/auth/login", asyncRoute(async (req, res) => {
   const data = loginSchema.parse(req.body);
-  const user = await findUser(data.identifier);
+  const user = await findUser(data.identifier, data.accountType);
   if (!user) return res.status(404).json({ error: "Account not found." });
   if (!data.password || !(await bcrypt.compare(data.password, user.password_hash))) {
     return res.status(401).json({ error: "Incorrect password." });
   }
+  await accountAccess(query, user.id);
   let loginOtp;
   try {
     loginOtp = await createOtp(user.id, "login");
@@ -707,9 +572,10 @@ app.post("/auth/login", asyncRoute(async (req, res) => {
 }));
 
 app.post("/auth/request-login-otp", asyncRoute(async (req, res) => {
-  const data = z.object({ identifier: z.string().trim().min(3) }).parse(req.body);
-  const user = await findUser(data.identifier);
+  const data = z.object({ identifier: z.string().trim().min(3), accountType:z.enum(['starter_demo','pro_live']).default('pro_live') }).parse(req.body);
+  const user = await findUser(data.identifier, data.accountType);
   if (!user) return res.status(404).json({ error: "Account not found." });
+  await accountAccess(query, user.id);
   let loginOtp;
   try {
     loginOtp = await createOtp(user.id, "login");
@@ -731,102 +597,12 @@ app.post("/auth/verify-login-otp", asyncRoute(async (req, res) => {
     if (otp.reason === "expired") return res.status(410).json({ error: "OTP expired. Please request a new OTP." });
     return res.status(400).json({ error: "Incorrect OTP. Please enter the latest OTP sent to you." });
   }
+  await accountAccess(query, data.userId);
   res.json({ token: issueToken(data.userId) });
 }));
 
-app.get("/payments/status", auth, asyncRoute(async (req, res) => {
-  const result = await query(
-    "select payment_status, paid_at from client_profiles where user_id=$1",
-    [req.userId]
-  );
-  const payment = result.rows[0] || { payment_status: "not_started", paid_at: null };
-  res.json({
-    plan: "pro_live",
-    amount: 100,
-    currency: "USD",
-    interval: "one_time",
-    status: payment.payment_status,
-    paidAt: payment.paid_at,
-    checkoutConfigured: hasPayPalConfig(),
-    provider: "paypal"
-  });
-}));
-
-app.post("/payments/checkout", auth, asyncRoute(async (req, res) => {
-  if (!hasPayPalConfig()) return res.status(503).json({ error: "Payments are not configured yet. Add the PayPal Client ID and Secret in Render." });
-  const userResult = await query(
-    `select u.id,u.email,u.customer_number,p.payment_status
-     from users u join client_profiles p on p.user_id=u.id
-     where u.id=$1 and u.account_type='pro_live'`,
-    [req.userId]
-  );
-  const user = userResult.rows[0];
-  if (!user) return res.status(404).json({ error: "Pro account not found." });
-  if (user.payment_status === "active") return res.json({ active: true, redirectUrl: `${publicFrontendUrl}/portal.html` });
-
-  let order;
-  try {
-    order = await paypalRequest("/v2/checkout/orders", {
-      method: "POST",
-      requestId: crypto.randomUUID(),
-      body: {
-        intent: "CAPTURE",
-        payment_source: {
-          paypal: {
-            experience_context: {
-              brand_name: "Zukunft Trading",
-              shipping_preference: "NO_SHIPPING",
-              user_action: "PAY_NOW",
-              return_url: `${publicFrontendUrl}/payment.html`,
-              cancel_url: `${publicFrontendUrl}/payment.html?cancelled=1`
-            }
-          }
-        },
-        purchase_units: [{
-          reference_id: "ZUKUNFT_PRO",
-          custom_id: user.id,
-          invoice_id: `${user.customer_number}-${Date.now()}`,
-          description: "Zukunft Trading Pro one-time activation",
-          amount: { currency_code: "USD", value: "100.00" }
-        }]
-      }
-    });
-  } catch (err) {
-    console.error("PayPal order creation failed:", err.message);
-    return res.status(502).json({ error: "PayPal could not start the payment. Please try again." });
-  }
-  const approvalUrl = order.links?.find(link => link.rel === "payer-action" || link.rel === "approve")?.href;
-  if (!approvalUrl) return res.status(502).json({ error: "PayPal did not return a checkout link." });
-  await query(
-    `update client_profiles set payment_status='pending', paypal_order_id=$2, updated_at=now() where user_id=$1`,
-    [req.userId, order.id]
-  );
-  res.status(201).json({ checkoutUrl: approvalUrl, orderId: order.id });
-}));
-
-app.post("/payments/confirm", auth, asyncRoute(async (req, res) => {
-  if (!hasPayPalConfig()) return res.status(503).json({ error: "Payments are not configured." });
-  const data = z.object({ orderId: z.string().min(8).max(64) }).parse(req.body);
-  const payment = await query("select paypal_order_id,payment_status from client_profiles where user_id=$1", [req.userId]);
-  if (payment.rows[0]?.payment_status === "active") return res.json({ active: true, status: "active" });
-  if (payment.rows[0]?.paypal_order_id !== data.orderId) return res.status(403).json({ error: "Payment order does not belong to this account." });
-
-  let order;
-  try {
-    order = await paypalRequest(`/v2/checkout/orders/${encodeURIComponent(data.orderId)}/capture`, {
-      method: "POST",
-      requestId: `capture-${data.orderId}`
-    });
-  } catch (err) {
-    if (err.status !== 422) {
-      console.error("PayPal capture failed:", err.message);
-      return res.status(502).json({ error: "PayPal has not completed the payment. Please try again." });
-    }
-    order = await paypalRequest(`/v2/checkout/orders/${encodeURIComponent(data.orderId)}`);
-  }
-  const active = await activatePayPalOrder(order, req.userId);
-  res.json({ active, status: active ? "active" : order.status });
-}));
+app.get("/payments/status", auth, (req,res) => res.json({ status:"active", checkoutConfigured:false, paymentRequired:false }));
+app.post(["/payments/checkout","/payments/confirm"], auth, (req,res) => res.status(410).json({error:"Payments have been removed. Continue directly to account connections."}));
 
 app.get("/me", auth, asyncRoute(async (req, res) => {
   const result = await query(
@@ -834,7 +610,7 @@ app.get("/me", auth, asyncRoute(async (req, res) => {
             up.plan_code as account_type, up.status as plan_status, up.demo_started_at, up.demo_expires_at, up.pro_started_at,
             pp.date_of_birth, pp.phone_code, pp.phone_number, pp.phone_verified,
             case when pp.date_of_birth is null then null else date_part('year', age(current_date, pp.date_of_birth))::int end as age,
-            p.payment_status,p.onboarding_step,p.risk_level,
+            'active' as payment_status,p.onboarding_step,p.risk_level,
             s.binance_status,s.binance_message,s.binance_checked_at,
             s.coinalyze_status,s.coinalyze_message,s.coinalyze_checked_at,
             s.capital_amount,s.capital_currency,s.bot_status,s.bot_status_updated_at,s.setup_completed_at,
@@ -847,7 +623,7 @@ app.get("/me", auth, asyncRoute(async (req, res) => {
      where u.id=$1`,
     [req.userId]
   );
-  res.json({ user: result.rows[0] });
+  res.json({ user: result.rows[0], serverTime:new Date().toISOString() });
 }));
 
 app.get("/onboarding/status", auth, requireActivePayment, asyncRoute(async (req, res) => {
@@ -861,7 +637,7 @@ app.post("/onboarding/api-keys", auth, requireActivePayment, (req, res) => {
   res.status(410).json({ error: "Connect or update each service separately using /onboarding/binance and /onboarding/coinalyze." });
 });
 
-registerCredentialSettings({ app, query, transaction, auth, requireActivePayment, asyncRoute, verifyBinanceFutures, verifyCoinalyze });
+registerCredentialSettings({ app, query, transaction, auth, requireActivePayment, asyncRoute, verifyBinanceFutures, verifyCoinalyze, assertAccess: accountAccess });
 
 app.post("/onboarding/capital", auth, requireActivePayment, asyncRoute(async (req, res) => {
   const data = capitalSchema.parse(req.body);
@@ -893,16 +669,17 @@ app.post("/bot/toggle", auth, requireActivePayment, asyncRoute(async (req, res) 
 registerWorkerPlatform({ app, query, auth, requireActivePayment, asyncRoute });
 
 app.use((err, req, res, next) => {
-  if (err instanceof z.ZodError) return res.status(400).json({ error: err.errors[0]?.message || "Invalid input", details: err.errors });
-  console.error(err);
+  if (err instanceof z.ZodError) return res.status(400).json({ error: err.issues[0]?.message || "Invalid input", details: err.issues });
+  if (!err.status || err.status >= 500) console.error('Request failed:', err.name);
   res.status(err.status || 500).json({ error: err.status ? err.message : "Server error" });
 });
 
-export { app };
+export { app, ensureRuntimeSchema };
 
 if (process.argv[1] && process.argv[1].endsWith("server.js")) {
   ensureRuntimeSchema()
     .then(() => {
+      startDemoMaintenance(transaction);
       app.listen(port, () => {
         console.log(`Zukunft Trading API running on http://localhost:${port}`);
       });

@@ -11,8 +11,8 @@
     "dev": "node --watch src/server.js",
     "db:migrate": "node src/migrate.js",
     "account:setup": "node src/create-setup-account.js",
-    "test:account": "node src/test-account-flow.js",
-    "test:paypal": "node src/test-paypal-flow.js"
+    "test:account": "node src/test-demo-integration.js",
+    "test:integration": "node src/test-demo-integration.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -23,6 +23,6 @@
     "jsonwebtoken": "^9.0.2",
     "nodemailer": "^10.0.13",
     "pg": "^8.13.1",
-    "zod": "^3.24.1"
+    "zod": "^4.6.7"
   }
 }
